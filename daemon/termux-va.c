@@ -492,6 +492,7 @@ typedef struct {
     int              encoder_stride;
     int              encoder_slice_height;
     int              avc_profile_verified; /* explicit profile matched an output SPS */
+    int              accept_sps_subst;       /* default encoder may substitute the AVC profile: warn, do not fail */
     int              negotiated;       /* 1 = client completed the handshake */
 
     /* output format details (written by the output thread only) */
@@ -1833,18 +1834,26 @@ static int encoder_validate_avc_profile(Session *s, const uint8_t *data, size_t 
             (data[i + 3] & 0x1f) != 7)
             continue;
         int actual = data[i + 4];
-        if (actual != expected) {
+        int substituted = (actual != expected);
+        if (substituted && !s->accept_sps_subst) {
             dlog(0, "[%d] encoder ignored AVC profile: requested profile_idc=%d, got=%d",
                  s->id, expected, actual);
             return -1;
         }
-        if (requested == 0x10000 && (i + 5 >= len || !(data[i + 5] & 0x40))) {
-            dlog(0, "[%d] encoder returned Baseline without the constrained-baseline flag",
-                 s->id);
-            return -1;
+        if (!substituted && requested == 0x10000 && (i + 5 >= len || !(data[i + 5] & 0x40))) {
+            if (!s->accept_sps_subst) {
+                dlog(0, "[%d] encoder returned Baseline without the constrained-baseline flag",
+                     s->id);
+                return -1;
+            }
+            dlog(0, "[%d] WARNING: encoder returned Baseline without the constrained-baseline flag (accepting actual SPS from default encoder)", s->id);
         }
-        if (!s->avc_profile_verified)
-            dlog(1, "[%d] verified AVC SPS profile_idc=%d", s->id, actual);
+        if (!s->avc_profile_verified) {
+            if (substituted)
+                dlog(0, "[%d] WARNING: accepting substituted AVC SPS profile_idc=%d (requested profile_idc=%d) from default encoder", s->id, actual, expected);
+            else
+                dlog(1, "[%d] verified AVC SPS profile_idc=%d", s->id, actual);
+        }
         s->avc_profile_verified = 1;
     }
     return 0;
@@ -2187,26 +2196,107 @@ static void *session_thread(void *arg)
             dlog(1, "[%d] requested AVC MediaCodec profile=%d", s->id, avc_profile);
         }
 
-        s->codec = AMediaCodec_createEncoderByType(s->mime);
-        if (!s->codec) {
-            dlog(0, "[%d] no available encoder: %s", s->id, s->mime);
+        /* enc5: per-candidate formats. The default (hardware) encoder
+         * is tried first with the essential format that the OMX.qcom
+         * AVC/HEVC encoders accept on this device (no profile key, no
+         * low-latency key; both make configure fail: profile via the
+         * ACodec profile_level update, low-latency via -22 EINVAL from
+         * ACodec/OMX-VENC; i-frame-interval must be present or
+         * configure fails with -38). The named Codec2 software
+         * encoder keeps the full baseline format above (it rejects
+         * minimal formats), and the default encoder with the baseline
+         * format is kept as a last resort. A failed candidate is
+         * stopped before deletion (see out_started): deleting a
+         * Codec2 codec without stop can abort the daemon from its
+         * callback thread. */
+        AMediaFormat *hw_fmt = AMediaFormat_new();
+        if (!hw_fmt) {
+            dlog(0, "[%d] AMediaFormat_new failed for encoder", s->id);
             AMediaFormat_delete(enc_fmt);
             goto out_fd;
         }
-        char *encoder_name = NULL;
-        if (AMediaCodec_getName(s->codec, &encoder_name) == AMEDIA_OK &&
-            encoder_name) {
-            dlog(1, "[%d] selected encoder: %s", s->id, encoder_name);
-            AMediaCodec_releaseName(s->codec, encoder_name);
+        AMediaFormat_setString(hw_fmt, TVA_MF_KEY_MIME, s->mime);
+        AMediaFormat_setInt32(hw_fmt, TVA_MF_KEY_WIDTH, s->w);
+        AMediaFormat_setInt32(hw_fmt, TVA_MF_KEY_HEIGHT, s->h);
+        AMediaFormat_setInt32(hw_fmt, TVA_MF_KEY_BIT_RATE, bitrate);
+        if (s->fps_num % s->fps_den == 0)
+            AMediaFormat_setInt32(hw_fmt, TVA_MF_KEY_FRAME_RATE,
+                                  (int)(s->fps_num / s->fps_den));
+        else
+            AMediaFormat_setFloat(hw_fmt, TVA_MF_KEY_FRAME_RATE,
+                                  (float)s->fps_num / s->fps_den);
+        AMediaFormat_setInt32(hw_fmt, TVA_MF_KEY_I_FRAME_INTERVAL, 1);
+        AMediaFormat_setInt32(hw_fmt, TVA_MF_KEY_MAX_INPUT_SIZE,
+                              (int32_t)(s->w * s->h * 3 / 2));
+        AMediaFormat_setInt32(hw_fmt, "color-format", COLOR_FORMAT_YUV420_SEMIPLANAR);
+        AMediaFormat_setInt32(hw_fmt, "bitrate-mode", 2); /* CBR */
+        AMediaFormat_setInt32(hw_fmt, "max-bframes", 0);
+        struct EncCand { const char *name; AMediaFormat *fmt; const char *flabel; int is_default; } stages[3];
+        int nstages = 0;
+        stages[nstages].name = NULL;
+        stages[nstages].fmt = hw_fmt;
+        stages[nstages].flabel = "essential";
+        stages[nstages].is_default = 1;
+        nstages++;
+        const char *sw_name = NULL;
+        if (!strcmp(s->mime, "video/avc"))
+            sw_name = "c2.android.avc.encoder";
+        else if (!strcmp(s->mime, "video/hevc"))
+            sw_name = "c2.android.hevc.encoder";
+        else if (!strcmp(s->mime, "video/x-vnd.on2.vp9"))
+            sw_name = "c2.android.vp9.encoder";
+        if (sw_name) {
+            stages[nstages].name = sw_name;
+            stages[nstages].fmt = enc_fmt;
+            stages[nstages].flabel = "baseline";
+            stages[nstages].is_default = 0;
+            nstages++;
         }
-        media_status_t st = AMediaCodec_configure(s->codec, enc_fmt, NULL, NULL, 1);
-        if (st != AMEDIA_OK) {
-            dlog(0, "[%d] encoder configure failed: %d", s->id, st);
+        stages[nstages].name = NULL;
+        stages[nstages].fmt = enc_fmt;
+        stages[nstages].flabel = "baseline";
+        stages[nstages].is_default = 1;
+        nstages++;
+        media_status_t st = AMEDIA_ERROR_UNKNOWN;
+        int enc_started = 0;
+        for (int ci = 0; ci < nstages; ci++) {
+            const char *cand = stages[ci].name;
+            s->codec = cand ? AMediaCodec_createCodecByName(cand)
+                            : AMediaCodec_createEncoderByType(s->mime);
+            if (!s->codec) {
+                dlog(0, "[%d] encoder candidate %s format=%s unavailable",
+                     s->id, cand ? cand : "(default)", stages[ci].flabel);
+                continue;
+            }
+            char *encoder_name = NULL;
+            if (AMediaCodec_getName(s->codec, &encoder_name) == AMEDIA_OK &&
+                encoder_name) {
+                dlog(1, "[%d] selected encoder: %s", s->id, encoder_name);
+                AMediaCodec_releaseName(s->codec, encoder_name);
+            }
+            dlog(1, "[%d] encoder candidate format=%s", s->id, stages[ci].flabel);
+            st = AMediaCodec_configure(s->codec, stages[ci].fmt, NULL, NULL, 1);
+            if (st != AMEDIA_OK) {
+                dlog(0, "[%d] encoder candidate %s format=%s configure failed: %d",
+                     s->id, cand ? cand : "(default)", stages[ci].flabel, (int)st);
+                AMediaCodec_stop(s->codec);
+                AMediaCodec_delete(s->codec);
+                s->codec = NULL;
+                continue;
+            }
+            s->accept_sps_subst = stages[ci].is_default;
+            enc_started = 1;
+            break;
+        }
+        if (!enc_started) {
+            dlog(0, "[%d] encoder configure failed: %d", s->id, (int)st);
             AMediaFormat_delete(enc_fmt);
-            goto out_started;
+            AMediaFormat_delete(hw_fmt);
+            goto out_fd;
         }
         st = AMediaCodec_start(s->codec);
         AMediaFormat_delete(enc_fmt);
+        AMediaFormat_delete(hw_fmt);
         if (st != AMEDIA_OK) {
             dlog(0, "[%d] encoder start failed: %d", s->id, st);
             goto out_started;
