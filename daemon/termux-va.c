@@ -2187,23 +2187,57 @@ static void *session_thread(void *arg)
             dlog(1, "[%d] requested AVC MediaCodec profile=%d", s->id, avc_profile);
         }
 
-        s->codec = AMediaCodec_createEncoderByType(s->mime);
-        if (!s->codec) {
-            dlog(0, "[%d] no available encoder: %s", s->id, s->mime);
+        /* enc2: try encoder candidates in order. The default encoder
+         * (createEncoderByType) stays preferred, but when its configure
+         * rejects the format (observed on this device: the OMX.qcom
+         * AVC/HEVC encoders return AMEDIA_ERROR_UNKNOWN (-10000) for
+         * every format variant tried, while the Codec2 software
+         * encoders accept the same format), fall back to the named
+         * software encoder. A failed candidate is stopped before
+         * deletion: deleting a Codec2 codec without stop can abort
+         * the daemon from its callback thread (see out_started). */
+        const char *enc_candidates[2];
+        int enc_ncand = 1;
+        enc_candidates[0] = NULL; /* default: createEncoderByType */
+        if (!strcmp(s->mime, "video/avc"))
+            enc_candidates[enc_ncand++] = "c2.android.avc.encoder";
+        else if (!strcmp(s->mime, "video/hevc"))
+            enc_candidates[enc_ncand++] = "c2.android.hevc.encoder";
+        else if (!strcmp(s->mime, "video/x-vnd.on2.vp9"))
+            enc_candidates[enc_ncand++] = "c2.android.vp9.encoder";
+        media_status_t st = AMEDIA_ERROR_UNKNOWN;
+        int enc_started = 0;
+        for (int ci = 0; ci < enc_ncand; ci++) {
+            const char *cand = enc_candidates[ci];
+            s->codec = cand ? AMediaCodec_createCodecByName(cand)
+                            : AMediaCodec_createEncoderByType(s->mime);
+            if (!s->codec) {
+                dlog(0, "[%d] encoder candidate %s unavailable",
+                     s->id, cand ? cand : "(default)");
+                continue;
+            }
+            char *encoder_name = NULL;
+            if (AMediaCodec_getName(s->codec, &encoder_name) == AMEDIA_OK &&
+                encoder_name) {
+                dlog(1, "[%d] selected encoder: %s", s->id, encoder_name);
+                AMediaCodec_releaseName(s->codec, encoder_name);
+            }
+            st = AMediaCodec_configure(s->codec, enc_fmt, NULL, NULL, 1);
+            if (st != AMEDIA_OK) {
+                dlog(0, "[%d] encoder candidate %s configure failed: %d",
+                     s->id, cand ? cand : "(default)", (int)st);
+                AMediaCodec_stop(s->codec);
+                AMediaCodec_delete(s->codec);
+                s->codec = NULL;
+                continue;
+            }
+            enc_started = 1;
+            break;
+        }
+        if (!enc_started) {
+            dlog(0, "[%d] encoder configure failed: %d", s->id, (int)st);
             AMediaFormat_delete(enc_fmt);
             goto out_fd;
-        }
-        char *encoder_name = NULL;
-        if (AMediaCodec_getName(s->codec, &encoder_name) == AMEDIA_OK &&
-            encoder_name) {
-            dlog(1, "[%d] selected encoder: %s", s->id, encoder_name);
-            AMediaCodec_releaseName(s->codec, encoder_name);
-        }
-        media_status_t st = AMediaCodec_configure(s->codec, enc_fmt, NULL, NULL, 1);
-        if (st != AMEDIA_OK) {
-            dlog(0, "[%d] encoder configure failed: %d", s->id, st);
-            AMediaFormat_delete(enc_fmt);
-            goto out_started;
         }
         st = AMediaCodec_start(s->codec);
         AMediaFormat_delete(enc_fmt);
